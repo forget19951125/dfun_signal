@@ -180,21 +180,41 @@ func TotalPnLBySymbolDirection(rounds []RoundPnL) map[string]float64 {
 	return m
 }
 
-// RoundProfitForSignal 根据 1440 根 K 内该 symbol 同方向的总收益判断有效/无效
-// 总收益 > 0 → 有效信号；总收益 <= 0（含 0）→ 无效信号
-func RoundProfitForSignal(s *Signal, rounds []RoundPnL, totalPnLMap map[string]float64) *bool {
-	p := new(bool)
-	var key string
+// pnlKeyForSignal 返回该 signal 在 totalPnLMap 中的 key
+func pnlKeyForSignal(s *Signal) string {
 	switch s.Type {
 	case SignalLongMain, SignalLongAdd, SignalLongExit:
-		key = fmt.Sprintf("%s|long", s.Symbol)
+		return fmt.Sprintf("%s|long", s.Symbol)
 	case SignalShortMain, SignalShortAdd, SignalShortPanic, SignalShortExit:
-		key = fmt.Sprintf("%s|short", s.Symbol)
-	default:
+		return fmt.Sprintf("%s|short", s.Symbol)
+	}
+	return ""
+}
+
+// TotalPnLAndProfitFactor 返回该 symbol 同方向的总 PnL 和盈利因子
+func TotalPnLAndProfitFactor(s *Signal, totalPnLMap map[string]float64, mainNotional float64) (totalPnL float64, profitFactor float64) {
+	key := pnlKeyForSignal(s)
+	if key == "" {
+		return 0, 0
+	}
+	totalPnL = totalPnLMap[key]
+	if mainNotional <= 0 {
+		mainNotional = 500
+	}
+	profitFactor = (totalPnL + mainNotional) / mainNotional
+	return totalPnL, profitFactor
+}
+
+// RoundProfitForSignal 根据 1440 根 K 内该 symbol 同方向的总收益判断有效/无效
+// 盈利因子 = (赚的钱 + 启动本金) / 启动本金；>= 1.2 为有效
+func RoundProfitForSignal(s *Signal, rounds []RoundPnL, totalPnLMap map[string]float64, mainNotional float64) *bool {
+	p := new(bool)
+	key := pnlKeyForSignal(s)
+	if key == "" {
 		*p = false
 		return p
 	}
-	total := totalPnLMap[key]
-	*p = total > 0
+	_, profitFactor := TotalPnLAndProfitFactor(s, totalPnLMap, mainNotional)
+	*p = profitFactor >= 1.2
 	return p
 }

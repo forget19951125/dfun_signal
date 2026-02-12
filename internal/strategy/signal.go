@@ -39,13 +39,15 @@ const (
 )
 
 type Signal struct {
-	Symbol      string
-	Type        SignalType
-	Price       float64
-	Time        time.Time
-	Timeframe   string
-	Extra       string
-	RoundProfit *bool // 模拟盈亏：true=盈利 round，false=亏损 round，nil=未平仓无法判断
+	Symbol        string
+	Type          SignalType
+	Price         float64
+	Time          time.Time
+	Timeframe     string
+	Extra         string
+	RoundProfit   *bool  // 模拟盈亏：true=盈利 round，false=亏损 round，nil=未平仓无法判断
+	TotalPnLUSDT  float64 // 该币种同方向总 PnL（USDT），用于 TG 展示
+	ProfitFactor  float64 // 盈利因子 (总PnL+本金)/本金，用于 TG 展示
 }
 
 type Position struct {

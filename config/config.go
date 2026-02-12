@@ -13,12 +13,19 @@ type Config struct {
 	MinDailyVolume   float64
 	ScanIntervalSec  int
 	KlineLookback    int
-	KlineInterval    string // "1h" 或 "4h"，与 TV 图表周期必须一致（策略名 ETH 4H）
-	ADXLimit         int    // ADX 阈值，默认 20
-	ADXRequireRising bool   // ADX 必须上升(adx>adx[1])，默认 true
-	KlineStoreDir    string // K 线存储目录，默认 data/klines
-	KlineMaxBars     int    // 单 symbol+tf 最多保留根数，默认 2000
-	ScanConcurrency  int    // 扫描并发数，默认 6，避免 CPU 满载
+	KlineInterval    string  // "1h" 或 "4h"，与 TV 图表周期必须一致（策略名 ETH 4H）
+	ADXLimit         int     // ADX 阈值，默认 20
+	ADXRequireRising bool    // ADX 必须上升(adx>adx[1])，默认 true
+	KlineStoreDir    string  // K 线存储目录，默认 data/klines
+	KlineMaxBars     int     // 单 symbol+tf 最多保留根数，默认 2000
+	ScanConcurrency  int     // 扫描并发数，默认 6，避免 CPU 满载
+	// 交易托管
+	TradingEnabled      bool    // 是否启用自动交易，默认 false
+	BinanceAPIKey       string  // 交易 API Key
+	BinanceAPISecret    string  // 交易 API Secret
+	MainNotionalUSDT    float64 // 底仓名义，默认 500
+	AddNotionalUSDT     float64 // 加仓名义，默认 300
+	MonitorIntervalSec  int     // 持仓监控间隔秒，默认 60（1 分钟）
 }
 
 func Load() *Config {
@@ -75,6 +82,25 @@ func Load() *Config {
 			scanConcurrency = i
 		}
 	}
+	tradingEnabled := os.Getenv("TRADING_ENABLED") == "1"
+	mainNotional := 500.0
+	if v := os.Getenv("MAIN_NOTIONAL_USDT"); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 {
+			mainNotional = f
+		}
+	}
+	addNotional := 300.0
+	if v := os.Getenv("ADD_NOTIONAL_USDT"); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 {
+			addNotional = f
+		}
+	}
+	monitorInterval := 60 // 1 分钟
+	if v := os.Getenv("MONITOR_INTERVAL_SEC"); v != "" {
+		if i, err := strconv.Atoi(v); err == nil && i >= 60 && i <= 600 {
+			monitorInterval = i
+		}
+	}
 	return &Config{
 		BinanceBaseURL:   baseURL,
 		ProxyURL:         proxyURL,
@@ -87,7 +113,13 @@ func Load() *Config {
 		ScanIntervalSec:  interval,
 		KlineLookback:    lookback,
 		KlineStoreDir:    klineStoreDir,
-		KlineMaxBars:     klineMaxBars,
-		ScanConcurrency:  scanConcurrency,
+		KlineMaxBars:        klineMaxBars,
+		ScanConcurrency:     scanConcurrency,
+		TradingEnabled:      tradingEnabled,
+		BinanceAPIKey:       os.Getenv("BINANCE_API_KEY"),
+		BinanceAPISecret:    os.Getenv("BINANCE_API_SECRET"),
+		MainNotionalUSDT:    mainNotional,
+		AddNotionalUSDT:    addNotional,
+		MonitorIntervalSec: monitorInterval,
 	}
 }

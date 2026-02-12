@@ -14,6 +14,7 @@ import (
 	"github.com/dfun_signal/internal/storage"
 	"github.com/dfun_signal/internal/strategy"
 	"github.com/dfun_signal/internal/telegram"
+	"github.com/dfun_signal/internal/trading"
 )
 
 // symbols4H 使用 4 小时 K 线的币种（BTC ETH BNB SOL SUI）
@@ -104,8 +105,24 @@ func main() {
 	// 每整点 2 分、32 分各执行一次；有信号才推送，并记录 K 线时间
 	pushedEntries := strategy.NewPushedEntries()
 	lastSignal := strategy.NewLastSignalState()
+	posStore := trading.NewPositionStore()
+	if err := posStore.Load(); err != nil {
+		log.Printf("加载 positions 失败: %v", err)
+	}
+	accountID := "default"
+	if cfg.TradingEnabled && cfg.BinanceAPIKey != "" && cfg.BinanceAPISecret != "" {
+		tc := binance.NewTradingClient(cfg.BinanceBaseURL, cfg.BinanceAPIKey, cfg.BinanceAPISecret, cfg.ProxyURL)
+		log.Printf("[启动] 开始同步币安已有持仓...")
+		if err := posStore.SyncFromBinance(accountID, tc); err != nil {
+			log.Printf("[启动] 同步币安已有持仓失败: %v", err)
+		} else if err := posStore.Save(); err != nil {
+			log.Printf("[启动] 保存同步后的 positions 失败: %v", err)
+		}
+		posStore.LogSummary(accountID)
+		go trading.RunPositionMonitor(bc, tc, posStore, cfg, tg, accountID)
+	}
 	log.Println("启动时先执行一次分析，之后每整点 2 分、32 分各执行...")
-	runScan(bc, tg, cfg, pushedEntries, lastSignal)
+	runScan(bc, tg, cfg, pushedEntries, lastSignal, posStore)
 
 	for {
 		now := time.Now()
@@ -122,7 +139,7 @@ func main() {
 		d := next.Sub(now)
 		log.Printf("下次分析: %s (%.0f 分钟后)", next.Format("15:04:05"), d.Minutes())
 		time.Sleep(d)
-		runScan(bc, tg, cfg, pushedEntries, lastSignal)
+		runScan(bc, tg, cfg, pushedEntries, lastSignal, posStore)
 	}
 }
 
@@ -188,7 +205,7 @@ func getFilteredSymbols(bc *binance.Client, minVol float64) ([]string, error) {
 	return filtered, nil
 }
 
-func runScan(bc *binance.Client, tg *telegram.Bot, cfg *config.Config, pushed *strategy.PushedEntries, lastSignal *strategy.LastSignalState) {
+func runScan(bc *binance.Client, tg *telegram.Bot, cfg *config.Config, pushed *strategy.PushedEntries, lastSignal *strategy.LastSignalState, posStore *trading.PositionStore) {
 	scanTime := time.Now()
 	symbols, err := getFilteredSymbols(bc, cfg.MinDailyVolume)
 	if err != nil {
@@ -242,12 +259,56 @@ func runScan(bc *binance.Client, tg *telegram.Bot, cfg *config.Config, pushed *s
 			}
 			log.Printf("[%s] 扫描完成，推送 %d 条信号到群组，K 线时间 %s", scanTime.Format("15:04:05"), len(allSignals), barTime.Format("01-02 15:04"))
 		}
+		// 交易托管：TRADING_ENABLED=1 且配置了 API 时执行
+		if cfg.TradingEnabled && cfg.BinanceAPIKey != "" && cfg.BinanceAPISecret != "" {
+			runTrading(cfg, allSignals, posStore)
+		}
 	} else {
 		log.Printf("[%s] 扫描完成，本次无新信号，不推送", scanTime.Format("15:04:05"))
 	}
 
 	if err := pushed.Save(); err != nil {
 		log.Printf("[%s] 保存 pushed_entries 失败: %v", scanTime.Format("15:04:05"), err)
+	}
+}
+
+func runTrading(cfg *config.Config, signals []*strategy.Signal, posStore *trading.PositionStore) {
+	executedStore := trading.NewExecutedStore()
+	if err := executedStore.Load(); err != nil {
+		log.Printf("[交易] 加载 executed_signals 失败: %v", err)
+	}
+	client := binance.NewTradingClient(cfg.BinanceBaseURL, cfg.BinanceAPIKey, cfg.BinanceAPISecret, cfg.ProxyURL)
+	executor := trading.NewExecutor(cfg.MainNotionalUSDT, cfg.AddNotionalUSDT)
+	accountID := "default"
+	executed := 0
+	posStoreModified := false
+	for _, s := range signals {
+		if executor.Execute(client, s, executedStore, accountID) {
+			executed++
+			switch s.Type {
+			case strategy.SignalLongMain:
+				posStore.AddLong(accountID, s.Symbol, s.Price)
+				posStoreModified = true
+			case strategy.SignalShortMain:
+				posStore.AddShort(accountID, s.Symbol, s.Price)
+				posStoreModified = true
+			case strategy.SignalLongExit, strategy.SignalShortExit:
+				posStore.Remove(accountID, s.Symbol)
+				posStoreModified = true
+			}
+		}
+	}
+	if executed > 0 {
+		if err := executedStore.Save(); err != nil {
+			log.Printf("[交易] 保存 executed_signals 失败: %v", err)
+		}
+		log.Printf("[交易] 本次执行 %d 笔", executed)
+	}
+	if posStoreModified {
+		if err := posStore.Save(); err != nil {
+			log.Printf("[交易] 保存 positions 失败: %v", err)
+		}
+		posStore.LogSummary(accountID)
 	}
 }
 
@@ -289,9 +350,10 @@ func scanSymbol(bc *binance.Client, symbol string, cfg *config.Config, pushed *s
 
 	var result []*strategy.Signal
 	for _, s := range recentSigs {
-		// 复制一份以便设置 RoundProfit，避免修改共享对象
+		// 复制一份以便设置 RoundProfit、TotalPnLUSDT、ProfitFactor，避免修改共享对象
 		sig := *s
-		sig.RoundProfit = strategy.RoundProfitForSignal(s, rounds, totalPnLMap)
+		sig.RoundProfit = strategy.RoundProfitForSignal(s, rounds, totalPnLMap, cfg.MainNotionalUSDT)
+		sig.TotalPnLUSDT, sig.ProfitFactor = strategy.TotalPnLAndProfitFactor(s, totalPnLMap, cfg.MainNotionalUSDT)
 		s = &sig
 
 		result = append(result, s)

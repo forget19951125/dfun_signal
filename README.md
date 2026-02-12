@@ -1,13 +1,13 @@
 # dfun_signal
 
-基于 TradingView Pine Script 策略的币安合约信号通知系统。策略与 TV 脚本一致，在 1H 做多、4H 做空时通过 Telegram 推送信号。
+基于 TradingView Pine Script 策略的币安合约信号通知系统。策略与 TV 脚本一致，通过 Telegram 推送信号。
 
 ## 功能
 
 - 监控币安全部 USDT 永续合约
 - 过滤：日成交量 ≥ 1000 万 USDT
-- 1H：多底仓、多加仓、跟踪止盈/止损出场
-- 4H：空底仓、空加仓、恐慌收割 50%、SuperTrend 止损出场
+- **山寨币**（除下方 5 个外）：1H 周期，做多/做空均用 1H（多底仓、多加仓、跟踪止盈/止损；空底仓、空加仓、恐慌收割 50%、SuperTrend 止损）
+- **BTC、ETH、BNB、SOL、SUI**：4H 周期，做多/做空均用 4H
 - Telegram 群组实时推送
 
 ## 配置

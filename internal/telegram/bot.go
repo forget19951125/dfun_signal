@@ -21,6 +21,14 @@ func init() {
 	}
 }
 
+// BeijingTZ 返回北京时间时区（供其他包格式化时间）
+func BeijingTZ() *time.Location {
+	if beijingTZ != nil {
+		return beijingTZ
+	}
+	return time.FixedZone("CST", 8*3600)
+}
+
 type Bot struct {
 	token  string
 	chatID string
@@ -52,6 +60,11 @@ func (b *Bot) SendSignal(s *strategy.Signal) error {
 // SendSignalsBundle 将本轮扫描的所有信号打包成一条消息发送，排版更美观
 func (b *Bot) SendSignalsBundle(signals []*strategy.Signal, scanTime time.Time) error {
 	text := formatSignalsBundle(signals, scanTime)
+	return b.send(text)
+}
+
+// SendMessage 发送任意 HTML 文本（用于监控平仓通知等）
+func (b *Bot) SendMessage(text string) error {
 	return b.send(text)
 }
 
@@ -133,6 +146,7 @@ func formatSignalsBundle(signals []*strategy.Signal, scanTime time.Time) string 
 				typeLabel := html.EscapeString(string(s.Type)) + " <i>[" + tag + "]</i>"
 				sb.WriteString(fmt.Sprintf("\n%s <b>%s</b> %s\n", emoji, html.EscapeString(s.Symbol), typeLabel))
 				sb.WriteString(fmt.Sprintf("   💵 %.4f · %s\n", s.Price, extra))
+				sb.WriteString(fmt.Sprintf("   📈 总PnL: %.1f USDT  盈利因子: %.2f\n", s.TotalPnLUSDT, s.ProfitFactor))
 				sb.WriteString(fmt.Sprintf("   🕐 %s\n", tSig.Format("01-02 15:04")))
 			}
 		}

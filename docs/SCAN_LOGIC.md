@@ -27,7 +27,7 @@
 3. RoundsWithFullPnL(allSignals)         → 每轮 PnL（开仓→平仓）
 4. TotalPnLBySymbolDirection(rounds)     → 按 symbol+direction 汇总总 PnL
 5. LiveSignalsFromBacktest(..., allSignals) → 只取最近 1 根 bar 的信号
-6. RoundProfitForSignal(...)             → 总收益>0 有效，<=0 无效
+6. RoundProfitForSignal(...)             → 盈利因子=(总PnL+本金)/本金，>=1.2 有效
 7. 多底仓/多加仓/空底仓/空加仓 一律推送，仅按盈利分配到有效/无效/待确认
 8. 有信号才推送，并更新 data/last_signal_time.json
 ```
