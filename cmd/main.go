@@ -1,0 +1,319 @@
+package main
+
+import (
+	"log"
+	"os"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/joho/godotenv"
+
+	"github.com/dfun_signal/config"
+	"github.com/dfun_signal/internal/binance"
+	"github.com/dfun_signal/internal/storage"
+	"github.com/dfun_signal/internal/strategy"
+	"github.com/dfun_signal/internal/telegram"
+)
+
+// symbols4H 使用 4 小时 K 线的币种（BTC ETH BNB SOL SUI）
+var symbols4H = map[string]bool{
+	"BTCUSDT": true, "ETHUSDT": true, "BNBUSDT": true, "SOLUSDT": true, "SUIUSDT": true,
+}
+
+func main() {
+	_ = godotenv.Load()
+	cfg := config.Load()
+
+	// PnL 模拟测试：PNL_SIM_TEST=1 SYMBOL=PIPPINUSDT 模拟 1 个月
+	if os.Getenv("PNL_SIM_TEST") == "1" {
+		runPnLSimTest(cfg)
+		return
+	}
+
+	if cfg.TelegramBotToken == "" || cfg.TelegramChatID == "" {
+		log.Fatal("请设置环境变量 TELEGRAM_BOT_TOKEN 和 TELEGRAM_CHAT_ID")
+	}
+
+	bc := binance.NewClient(cfg.BinanceBaseURL, cfg.ProxyURL)
+	tg := telegram.NewBot(cfg.TelegramBotToken, cfg.TelegramChatID, cfg.ProxyURL)
+
+	// 支持 SYMBOL 环境变量指定回测标的，默认 HYPEUSDT（仅影响回测；实盘扫描用 getFilteredSymbols）
+	symbol := os.Getenv("SYMBOL")
+	if symbol == "" {
+		symbol = "HYPEUSDT"
+	}
+	tf := cfg.KlineInterval
+	if tf == "" {
+		tf = "1h"
+	}
+	lookback := 1000
+	if cfg.KlineLookback > lookback {
+		lookback = cfg.KlineLookback
+	}
+	count := 10
+	if c := os.Getenv("BACKTEST_COUNT"); c != "" {
+		if n, err := strconv.Atoi(c); err == nil && n > 0 {
+			count = n
+		}
+	}
+	log.Printf("回测 %s 最近 %d 个信号（%s=%d根；周期需与 TV 一致）...", symbol, count, tf, lookback)
+	klines, err1 := bc.GetKlinesChunked(symbol, tf, lookback)
+	if err1 != nil {
+		log.Fatalf("获取 K 线失败: %v", err1)
+	}
+	tfLabel := "1H"
+	if tf == "4h" {
+		tfLabel = "4H"
+	}
+	signals := strategy.BacktestSignals(symbol, klines, count, strategy.BacktestOpts{
+		ADXLimit:         cfg.ADXLimit,
+		ADXRequireRising: cfg.ADXRequireRising,
+		Debug:            os.Getenv("DEBUG") == "1",
+		Timeframe:        tfLabel,
+	})
+	log.Printf("%s 共 %d 根（周期需与 TV 图表一致）", tfLabel, len(klines))
+	for i, s := range signals {
+		tUTC := s.Time.UTC()
+		log.Printf("最近信号 #%d: %s UTC | %s %s @ %.4f | %s",
+			len(signals)-i, tUTC.Format("01-02 15:04"), s.Timeframe, s.Type, s.Price, s.Extra)
+	}
+	if len(signals) > 0 && os.Getenv("BACKTEST_ONLY") == "1" {
+		log.Println("--- 信号 bar 的 O/H/L/C（与 TV BINANCE FUTURES 逐 bar 核对）---")
+		for _, sig := range signals {
+			ts := sig.Time.UnixMilli()
+			for _, k := range klines {
+				if k.OpenTime == ts || k.CloseTime == ts {
+					log.Printf("  %s %s | O=%.4f H=%.4f L=%.4f C=%.4f",
+						sig.Time.UTC().Format("01-02 15:04"), sig.Type, k.Open, k.High, k.Low, k.Close)
+					break
+				}
+			}
+		}
+	}
+	if len(signals) == 0 {
+		log.Println("无历史信号（策略条件未触发）")
+	}
+
+	if os.Getenv("BACKTEST_ONLY") == "1" {
+		log.Println("BACKTEST_ONLY=1，仅回测模式，退出")
+		return
+	}
+
+	// 实盘扫描：回测引擎计算，日交易量>=1000万，BTC/ETH/BNB/SOL/SUI 用 4H
+	// 每整点 2 分、32 分各执行一次；有信号才推送，并记录 K 线时间
+	pushedEntries := strategy.NewPushedEntries()
+	lastSignal := strategy.NewLastSignalState()
+	log.Println("启动时先执行一次分析，之后每整点 2 分、32 分各执行...")
+	runScan(bc, tg, cfg, pushedEntries, lastSignal)
+
+	for {
+		now := time.Now()
+		next02 := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 2, 0, 0, now.Location())
+		next32 := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 32, 0, 0, now.Location())
+		var next time.Time
+		if now.Before(next02) {
+			next = next02
+		} else if now.Before(next32) {
+			next = next32
+		} else {
+			next = next02.Add(time.Hour)
+		}
+		d := next.Sub(now)
+		log.Printf("下次分析: %s (%.0f 分钟后)", next.Format("15:04:05"), d.Minutes())
+		time.Sleep(d)
+		runScan(bc, tg, cfg, pushedEntries, lastSignal)
+	}
+}
+
+func runPnLSimTest(cfg *config.Config) {
+	symbol := os.Getenv("SYMBOL")
+	if symbol == "" {
+		symbol = "PIPPINUSDT"
+	}
+	klinesCount := 720 // 1 个月 1H = 30*24
+	if c := os.Getenv("PNL_SIM_KLINES"); c != "" {
+		if n, err := strconv.Atoi(c); err == nil && n >= 250 {
+			klinesCount = n
+		}
+	}
+	bc := binance.NewClient(cfg.BinanceBaseURL, cfg.ProxyURL)
+	log.Printf("PnL 模拟测试: %s, %d 根 K 线 (10000 USDT/笔)", symbol, klinesCount)
+	klines, err := bc.GetKlinesChunked(symbol, "1h", klinesCount)
+	if err != nil {
+		log.Fatalf("获取 K 线失败: %v", err)
+	}
+	signals := strategy.BacktestSignals(symbol, klines, 999, strategy.BacktestOpts{
+		ADXLimit: cfg.ADXLimit, ADXRequireRising: cfg.ADXRequireRising, Timeframe: "1H",
+	})
+	rounds := strategy.RoundsWithFullPnL(signals)
+	log.Printf("信号数: %d, 交易轮数: %d", len(signals), len(rounds))
+	log.Println("--- 信号明细（可与 TV 对照）---")
+	for _, s := range signals {
+		log.Printf("  %s %s @ %.4f | %s", s.Time.UTC().Format("01-02 15:04"), s.Type, s.Price, s.Extra)
+	}
+	log.Println("--- 每轮 PnL ---")
+	var totalPnL float64
+	for i, r := range rounds {
+		totalPnL += r.PnLUSDT
+		emoji := "❌"
+		if r.Profit {
+			emoji = "✅"
+		}
+		log.Printf("  轮 %d %s %s | PnL=%.2f USDT | 累计 %.2f", i+1, emoji, r.Direction, r.PnLUSDT, totalPnL)
+	}
+	log.Printf("累计 PnL: %.2f USDT (可对比 TV 回测)", totalPnL)
+}
+
+func getFilteredSymbols(bc *binance.Client, minVol float64) ([]string, error) {
+	all, err := bc.GetUSDTPerpetuals()
+	if err != nil {
+		return nil, err
+	}
+	tickers, err := bc.GetAll24hTickers()
+	if err != nil {
+		return nil, err
+	}
+	var filtered []string
+	for _, s := range all {
+		t, ok := tickers[s]
+		if !ok {
+			continue
+		}
+		qv, _ := strconv.ParseFloat(t.QuoteVolume, 64)
+		if qv >= minVol {
+			filtered = append(filtered, s)
+		}
+	}
+	return filtered, nil
+}
+
+func runScan(bc *binance.Client, tg *telegram.Bot, cfg *config.Config, pushed *strategy.PushedEntries, lastSignal *strategy.LastSignalState) {
+	scanTime := time.Now()
+	symbols, err := getFilteredSymbols(bc, cfg.MinDailyVolume)
+	if err != nil {
+		log.Printf("[%s] 获取币种列表失败: %v", scanTime.Format("15:04:05"), err)
+		return
+	}
+	log.Printf("[%s] 开始扫描 %d 个币种（回测引擎，日交易量>=%.0f万，整点 2/32 分统计）...", scanTime.Format("15:04:05"), len(symbols), cfg.MinDailyVolume/1e4)
+
+	if err := pushed.Load(); err != nil {
+		log.Printf("[%s] 加载 pushed_entries 失败: %v", scanTime.Format("15:04:05"), err)
+	}
+
+	var allSignals []*strategy.Signal
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	conc := cfg.ScanConcurrency
+	if conc <= 0 {
+		conc = 6
+	}
+	sem := make(chan struct{}, conc)
+	for _, sym := range symbols {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(symbol string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			sigs := scanSymbol(bc, symbol, cfg, pushed)
+			if len(sigs) > 0 {
+				mu.Lock()
+				allSignals = append(allSignals, sigs...)
+				mu.Unlock()
+			}
+		}(sym)
+	}
+	wg.Wait()
+
+	// 只要有新信号才推送，并记录 K 线时间（新信号对应新 bar，时间会变）
+	if len(allSignals) > 0 {
+		if err := tg.SendSignalsBundle(allSignals, scanTime); err != nil {
+			log.Printf("TG 推送失败: %v", err)
+		} else {
+			// 取信号对应的 K 线时间（最新 bar）
+			var barTime time.Time
+			for _, s := range allSignals {
+				if s.Time.After(barTime) {
+					barTime = s.Time
+				}
+			}
+			if err := lastSignal.Save(barTime); err != nil {
+				log.Printf("[%s] 保存 last_signal_time 失败: %v", scanTime.Format("15:04:05"), err)
+			}
+			log.Printf("[%s] 扫描完成，推送 %d 条信号到群组，K 线时间 %s", scanTime.Format("15:04:05"), len(allSignals), barTime.Format("01-02 15:04"))
+		}
+	} else {
+		log.Printf("[%s] 扫描完成，本次无新信号，不推送", scanTime.Format("15:04:05"))
+	}
+
+	if err := pushed.Save(); err != nil {
+		log.Printf("[%s] 保存 pushed_entries 失败: %v", scanTime.Format("15:04:05"), err)
+	}
+}
+
+// scanSymbol 用回测引擎计算该币种最近 1 根 bar 的信号，BTC/ETH/BNB/SOL/SUI 用 4H，其余 1H
+// 每次直拉最新 K 线（不缓存），只推送上一根已收盘 bar 的信号
+func scanSymbol(bc *binance.Client, symbol string, cfg *config.Config, pushed *strategy.PushedEntries) []*strategy.Signal {
+	t0 := time.Now()
+	tf := "1h"
+	tfLabel := "1H"
+	if symbols4H[symbol] {
+		tf = "4h"
+		tfLabel = "4H"
+	}
+
+	// 分片拉取 1440 根供回测（币安单次最多 500，需约 3 次请求）
+	required := storage.KlineSimBars
+	if cfg.KlineLookback > required {
+		required = cfg.KlineLookback
+	}
+	klines, err := bc.GetKlinesChunked(symbol, tf, required)
+	tFetch := time.Since(t0)
+	if err != nil {
+		return nil
+	}
+
+	t1 := time.Now()
+	opts := strategy.BacktestOpts{
+		ADXLimit:         cfg.ADXLimit,
+		ADXRequireRising: cfg.ADXRequireRising,
+		Timeframe:        tfLabel,
+	}
+
+	allSignals := strategy.BacktestSignals(symbol, klines, 9999, opts)
+	rounds := strategy.RoundsWithFullPnL(allSignals)
+	totalPnLMap := strategy.TotalPnLBySymbolDirection(rounds)
+	tBacktest := time.Since(t1)
+
+	recentSigs := strategy.LiveSignalsFromBacktest(symbol, klines, opts, allSignals)
+
+	var result []*strategy.Signal
+	for _, s := range recentSigs {
+		// 复制一份以便设置 RoundProfit，避免修改共享对象
+		sig := *s
+		sig.RoundProfit = strategy.RoundProfitForSignal(s, rounds, totalPnLMap)
+		s = &sig
+
+		result = append(result, s)
+		switch s.Type {
+		case strategy.SignalLongMain:
+			pushed.SetLong(symbol, true)
+		case strategy.SignalShortMain:
+			pushed.SetShort(symbol, true)
+		case strategy.SignalLongExit:
+			pushed.SetLong(symbol, false)
+		case strategy.SignalShortExit:
+			pushed.SetShort(symbol, false)
+		}
+	}
+
+	total := time.Since(t0)
+	// 耗时>3s 时打印分解，便于排查慢币种
+	if total > 3*time.Second {
+		log.Printf("  [耗时] %s 总%.1fs (拉取%.2fs 回测%.2fs)", symbol, total.Seconds(), tFetch.Seconds(), tBacktest.Seconds())
+	}
+	for _, s := range result {
+		log.Printf("  ✓ %s %s @ %.4f", symbol, s.Type, s.Price)
+	}
+	return result
+}
