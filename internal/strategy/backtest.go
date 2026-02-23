@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"os"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/dfun_signal/internal/binance"
@@ -16,16 +18,17 @@ type BacktestOpts struct {
 	ADXLimit         int
 	ADXRequireRising bool
 	Debug            bool
-	Timeframe        string // "1H" 或 "4H"，需与 TV 图表周期一致
+	Timeframe        string    // "1H" 或 "4H"，需与 TV 图表周期一致
+	TradingStartTime time.Time // 非零时，在该时刻清空仓位并从头开始（模拟 TV 数据起始范围不同）
 }
 
-// signalTime 返回信号时间。Pine strategy.close 在 bar close 成交，1H 用 OpenTime+1h=17:00；其余用 OpenTime
+// signalTime 返回信号时间（UTC），与 TV/Binance 一致。Pine 条件 bar close → fill 下一 bar open
 func signalTime(k binance.Kline, typ SignalType) time.Time {
+	t := time.UnixMilli(k.OpenTime).UTC()
 	if typ == SignalShortPanic {
-		// 1H bar 的 close = 下一整点，用 OpenTime+1h 保证显示 17:00
-		return time.UnixMilli(k.OpenTime).Add(time.Hour)
+		return t.Add(time.Hour)
 	}
-	return time.UnixMilli(k.OpenTime)
+	return t
 }
 
 // BacktestSignals 遍历历史 K 线，收集所有信号
@@ -46,23 +49,41 @@ func BacktestSignals(symbol string, klines1h []binance.Kline, count int, opts Ba
 	if len(klines1h) < minLen {
 		return nil
 	}
+	// Pine v36: last_cmd_bar 同一 bar 只发一条指令，多空顺序：先多后空
+	lastCmdBar := -1
+	tradingStartApplied := false
 	// 单 pass、单 store：多空互斥，开反向仓时先平对手仓（与 Pine strategy 一致）
 	// 传入完整 klines 以便 Entry/Add 能访问 klines[i+1].Open 作为 fill 价
 	for i := minLen; i < len(klines1h); i++ {
-		sigs := check1HLongAtBar(symbol, klines1h, i, store, tfLabel)
+		// TradingStartTime：模拟 TV 数据起始，在该时刻清空仓位并重置（TV 回测范围可能晚于 Binance）
+		if opts.TradingStartTime.UnixMilli() > 0 && klines1h[i].OpenTime >= opts.TradingStartTime.UnixMilli() && !tradingStartApplied {
+			store.Clear()
+			lastCmdBar = -1
+			tradingStartApplied = true
+		}
+		canExecute := i > lastCmdBar
+		sigs := check1HLongAtBar(symbol, klines1h, i, store, tfLabel, canExecute)
+		executed := false
 		for _, s := range sigs {
 			barIdx := i
 			if (s.Type == SignalLongMain || s.Type == SignalLongAdd) && i+1 < len(klines1h) {
 				barIdx = i + 1 // Pine: 条件当前 bar close，fill 下一 bar open
+				executed = true
 			}
 			s.Time = signalTime(klines1h[barIdx], s.Type)
 			all = append(all, s)
 		}
-		sigs = checkShortAtBar(symbol, klines1h, i, store, tfLabel, adxLimit, adxRising)
+		if executed {
+			lastCmdBar = i
+		}
+		// Pine: 同一 bar 任一 order 执行后 can_execute 即 false，多先于空，故 long 执行后 short 不再执行
+		canExecuteShort := canExecute && !executed
+		sigs = checkShortAtBar(symbol, klines1h, i, store, tfLabel, adxLimit, adxRising, canExecuteShort)
 		for _, s := range sigs {
 			barIdx := i
 			if (s.Type == SignalShortMain || s.Type == SignalShortAdd) && i+1 < len(klines1h) {
 				barIdx = i + 1 // Pine: 条件当前 bar close，fill 下一 bar open
+				lastCmdBar = i
 			}
 			s.Time = signalTime(klines1h[barIdx], s.Type)
 			all = append(all, s)
@@ -93,6 +114,16 @@ func BacktestSignals(symbol string, klines1h []binance.Kline, count int, opts Ba
 	}
 	if opts.Debug && len(all) > 0 {
 		debugTraceLongAddExitBars(symbol, klines1h, all, minLen)
+	}
+	if (opts.Debug || os.Getenv("DEBUG_MOODEN") == "1") && symbol == "MOODENGUSDT" {
+		debugMoodenAlign(klines1h, minLen) // TV vs Go 对齐诊断：12-29 多底仓、02-11 空底仓
+	}
+	if opts.Debug && symbol == "SOMIUSDT" {
+		debugSomiAlign(klines1h, minLen)       // TV 空底仓 12-22 20:00、空加仓 12-23 04:00
+		debugSomiLongAlign(klines1h, minLen)   // TV 多底仓 12-27 09:00、多加仓 12-29 01:00；Go 为 08:00+10:00
+	}
+	if os.Getenv("DEBUG_EXPORT_IND") == "1" && symbol == "MOODENGUSDT" {
+		debugExportIndicators(klines1h, minLen) // 导出指标供与 TV 逐 bar 对照
 	}
 	return trimToCount(all, count)
 }
@@ -126,13 +157,18 @@ func LiveSignalsFromBacktest(symbol string, klines []binance.Kline, opts Backtes
 		tfLabel = "1H"
 	}
 	store := NewPositionStore()
+	lastCmdBar := -1
 	var recent []*Signal
 	for i := minLen; i < n; i++ {
-		sigs := check1HLongAtBar(symbol, klines, i, store, tfLabel)
+		canExecute := i > lastCmdBar
+		sigs := check1HLongAtBar(symbol, klines, i, store, tfLabel, canExecute)
+		executed := false
 		for _, s := range sigs {
 			barIdx := i
 			if (s.Type == SignalLongMain || s.Type == SignalLongAdd) && i+1 < n {
 				barIdx = i + 1
+				lastCmdBar = i
+				executed = true
 			}
 			s.Time = signalTime(klines[barIdx], s.Type)
 			if i >= n-1 {
@@ -140,11 +176,13 @@ func LiveSignalsFromBacktest(symbol string, klines []binance.Kline, opts Backtes
 				recent = append(recent, s)
 			}
 		}
-		sigs = checkShortAtBar(symbol, klines, i, store, tfLabel, adxLimit, adxRising)
+		canExecuteShort := i > lastCmdBar && !executed
+		sigs = checkShortAtBar(symbol, klines, i, store, tfLabel, adxLimit, adxRising, canExecuteShort)
 		for _, s := range sigs {
 			barIdx := i
 			if (s.Type == SignalShortMain || s.Type == SignalShortAdd) && i+1 < n {
 				barIdx = i + 1
+				lastCmdBar = i
 			}
 			s.Time = signalTime(klines[barIdx], s.Type)
 			if i >= n-1 {
@@ -407,8 +445,8 @@ func debugSonLongBars(symbol string, klines []binance.Kline, start int) {
 	store := NewPositionStore()
 	adxLim, adxRising := ADXLimit, true
 	for i := start; i < idx06; i++ {
-		check1HLongAtBar(symbol, klines[:i+1], i, store, "1H")
-		checkShortAtBar(symbol, klines[:i+1], i, store, "1H", adxLim, adxRising)
+		check1HLongAtBar(symbol, klines[:i+1], i, store, "1H", true)
+		checkShortAtBar(symbol, klines[:i+1], i, store, "1H", adxLim, adxRising, true)
 	}
 	hasShortAt05 := store.HasShort(symbol)
 	// 多底仓条件：条件 bar 05:00 满足 C>UB && C>EMA && base，06:00 open 成交
@@ -437,8 +475,8 @@ func debugSonLongBars(symbol string, klines []binance.Kline, start int) {
 		// 多加仓：条件 bar 19:00，成交 20:00，条件 prevC > avg + prevAtr
 		store2 := NewPositionStore()
 		for i := start; i <= idx20; i++ {
-			check1HLongAtBar(symbol, klines[:i+1], i, store2, "1H")
-			checkShortAtBar(symbol, klines[:i+1], i, store2, "1H", adxLim, adxRising)
+			check1HLongAtBar(symbol, klines[:i+1], i, store2, "1H", true)
+			checkShortAtBar(symbol, klines[:i+1], i, store2, "1H", adxLim, adxRising, true)
 		}
 		pos := store2.GetLong(symbol)
 		prevC19 := closes[idx19]
@@ -511,14 +549,14 @@ func debugSonExitCompare(symbol string, klines []binance.Kline, start int) {
 	for i := start; i < n; i++ {
 		t := time.UnixMilli(klines[i].OpenTime).UTC()
 		if !(t.Month() == 1 && t.Day() == 25 && t.Hour() >= 14 && t.Hour() <= 20) {
-			check1HLongAtBar(symbol, klines, i, store, "1H")
-			checkShortAtBar(symbol, klines, i, store, "1H", ADXLimit, true)
+			check1HLongAtBar(symbol, klines, i, store, "1H", true)
+			checkShortAtBar(symbol, klines, i, store, "1H", ADXLimit, true, true)
 			continue
 		}
 		pos := store.GetLong(symbol)
 		if pos == nil {
-			check1HLongAtBar(symbol, klines, i, store, "1H")
-			checkShortAtBar(symbol, klines, i, store, "1H", ADXLimit, true)
+			check1HLongAtBar(symbol, klines, i, store, "1H", true)
+			checkShortAtBar(symbol, klines, i, store, "1H", ADXLimit, true, true)
 			continue
 		}
 		o, h, l, c := klines[i].Open, highs[i], lows[i], closes[i]
@@ -543,8 +581,8 @@ func debugSonExitCompare(symbol string, klines []binance.Kline, start int) {
 		exitPrev := l < trailPrev
 		log.Printf("  [%d] %s O=%.4f H=%.4f L=%.4f C=%.4f | stCur=%.4f stPrev=%.4f trail=%.4f trailCur=%.4f trailPrev=%.4f | L<cur=%v L<prev=%v",
 			i, t.Format("01-02 15:04"), o, h, l, c, stCur, stPrev, trail, trailCur, trailPrev, exitCur, exitPrev)
-		check1HLongAtBar(symbol, klines, i, store, "1H")
-		checkShortAtBar(symbol, klines, i, store, "1H", ADXLimit, true)
+		check1HLongAtBar(symbol, klines, i, store, "1H", true)
+		checkShortAtBar(symbol, klines, i, store, "1H", ADXLimit, true, true)
 	}
 	log.Println("=== 多单校准结束 ===")
 
@@ -555,14 +593,14 @@ func debugSonExitCompare(symbol string, klines []binance.Kline, start int) {
 		t := time.UnixMilli(klines[i].OpenTime).UTC()
 		inShortRange := (t.Month() == 2 && t.Day() == 5 && t.Hour() >= 11) || (t.Month() == 2 && t.Day() == 6 && t.Hour() <= 14)
 		if !inShortRange {
-			check1HLongAtBar(symbol, klines, i, store, "1H")
-			checkShortAtBar(symbol, klines, i, store, "1H", ADXLimit, true)
+			check1HLongAtBar(symbol, klines, i, store, "1H", true)
+			checkShortAtBar(symbol, klines, i, store, "1H", ADXLimit, true, true)
 			continue
 		}
 		pos := store.GetShort(symbol)
 		if pos == nil {
-			check1HLongAtBar(symbol, klines, i, store, "1H")
-			checkShortAtBar(symbol, klines, i, store, "1H", ADXLimit, true)
+			check1HLongAtBar(symbol, klines, i, store, "1H", true)
+			checkShortAtBar(symbol, klines, i, store, "1H", ADXLimit, true, true)
 			continue
 		}
 		h := highs[i]
@@ -581,8 +619,8 @@ func debugSonExitCompare(symbol string, klines []binance.Kline, start int) {
 		exitC := i > 0 && prevDir == -1 && prevHigh > prevST
 		log.Printf("  [%d] %s H=%.4f | ST=%.4f dir=%d prevDir=%d | exitA(H>ST)=%v exitB(flip)=%v exitC(prevH>prevST)=%v",
 			i, t.Format("01-02 15:04"), h, stShort, stDir, prevDir, exitA, exitB, exitC)
-		check1HLongAtBar(symbol, klines, i, store, "1H")
-		checkShortAtBar(symbol, klines, i, store, "1H", ADXLimit, true)
+		check1HLongAtBar(symbol, klines, i, store, "1H", true)
+		checkShortAtBar(symbol, klines, i, store, "1H", ADXLimit, true, true)
 	}
 	log.Println("=== 空单校准结束 ===")
 }
@@ -662,8 +700,8 @@ func debugPippinShort(symbol string, klines []binance.Kline, start int) {
 	log.Printf("\n=== PIPPIN TV: 01-31 18:00空底仓 21:00加仓 02-01 16:00 Exit_Short 诊断 ===")
 	store := NewPositionStore()
 	for i := start; i < len(klines); i++ {
-		check1HLongAtBar(symbol, klines[:i+1], i, store, "1H")
-		checkShortAtBar(symbol, klines[:i+1], i, store, "1H", adxLim, adxRising)
+		check1HLongAtBar(symbol, klines[:i+1], i, store, "1H", true)
+		checkShortAtBar(symbol, klines[:i+1], i, store, "1H", adxLim, adxRising, true)
 	}
 	for _, b := range bars {
 		if b.idx <= 0 {
@@ -696,7 +734,7 @@ func debugTraceLongAddExitBars(symbol string, klines []binance.Kline, all []*Sig
 		if posBefore != nil {
 			_ = posBefore
 		}
-		sigs := check1HLongAtBar(symbol, klines, i, store, "1H")
+		sigs := check1HLongAtBar(symbol, klines, i, store, "1H", true)
 		for _, s := range sigs {
 			if s.Type == SignalLongAdd || s.Type == SignalLongExit {
 				tStr := time.UnixMilli(klines[i].OpenTime).UTC().Format("01-02 15:04")
@@ -707,7 +745,7 @@ func debugTraceLongAddExitBars(symbol string, klines []binance.Kline, all []*Sig
 					}
 					stLong := stAtBar(highs, lows, closes, i, STFactorLong)
 					trailStop := hSince * (1 - LongTrailPct)
-					if stLong > 0 && stLong < closes[i] {
+					if stLong > 0 {
 						trailStop = math.Max(stLong, trailStop)
 					}
 					log.Printf("  %s 多出场 | O=%.4f H=%.4f L=%.4f C=%.4f | HighSince=%.4f trailStop=%.4f stLong=%.4f | L(%.4f)<trail=%v",
@@ -769,15 +807,14 @@ func debugPippinLong(symbol string, klines []binance.Kline, start int) {
 				hSince = h
 			}
 			trailStop := hSince * (1 - LongTrailPct)
-			// 仅当 stLong 低于 close（uptrend）时参与，与 check1HLongAtBar 一致
-			if stLong > 0 && stLong < c && stLong > trailStop {
-				trailStop = stLong
+			if stLong > 0 {
+				trailStop = math.Max(stLong, trailStop)
 			}
 			wouldExit := c < trailStop
 			log.Printf("  [%d] %s O=%.4f H=%.4f L=%.4f C=%.4f | stLong=%.4f HighSince=%.4f trailStop=%.4f C<trail=%v => %s",
 				idx, tStr, o, h, l, c, stLong, hSince, trailStop, wouldExit, map[bool]string{true: "出场!", false: "持有"}[wouldExit])
 		}
-		_ = check1HLongAtBar(symbol, klines[:idx+1], idx, store, "1H")
+		_ = check1HLongAtBar(symbol, klines[:idx+1], idx, store, "1H", true)
 	}
 	log.Println("=== PIPPIN 多单诊断结束 ===")
 }
@@ -899,7 +936,7 @@ func debugPippinWarmupDiagnosis(klines []binance.Kline, all []*Signal, minLen in
 	n := len(klines)
 	log.Printf("\n=== PIPPIN 错误信号 warmup 诊断（01-22 多加仓、01-23 多出场、01-27 空出场）===")
 	log.Printf("  K线总数=%d  minLen=%d  回测从 bar[%d] 开始", n, minLen, minLen)
-	log.Printf("  指标 warmup 需求: EMA(200)需~200+   Donchian(30)需30   DMI/ADX(14)需~50")
+	log.Printf("  指标 warmup 需求: EMA(200)需~200+   Donchian(30)需30   DMI/ADX(%d)需~50", DMIPeriod)
 	for _, tgt := range targets {
 		idx := -1
 		for i, k := range klines {
@@ -927,14 +964,14 @@ func debugTraceShortFlow(klines []binance.Kline, start, adxLim int, adxRising bo
 	store := NewPositionStore()
 	var shorts []*Signal
 	for i := start; i < len(klines); i++ {
-		longSigs := check1HLongAtBar("", klines[:i+1], i, store, "1H") // 先跑多，可能触发开多平空
+		longSigs := check1HLongAtBar("", klines[:i+1], i, store, "1H", true) // 先跑多，可能触发开多平空
 		for _, s := range longSigs {
 			s.Time = time.UnixMilli(klines[i].OpenTime)
 			if s.Type == SignalShortExit {
 				shorts = append(shorts, s)
 			}
 		}
-		sigs := checkShortAtBar("", klines[:i+1], i, store, "1H", adxLim, adxRising)
+		sigs := checkShortAtBar("", klines[:i+1], i, store, "1H", adxLim, adxRising, true)
 		for _, s := range sigs {
 			s.Time = time.UnixMilli(klines[i].OpenTime)
 			if s.Type == SignalShortMain || s.Type == SignalShortAdd || s.Type == SignalShortExit || s.Type == SignalShortPanic {
@@ -1018,6 +1055,436 @@ func debugSTDirFromShortEntry(klines []binance.Kline, start, adxLim int, shorts 
 		log.Printf("  [%d] %s UTC prevDir=%d stDir=%d ST=%.4f C=%.4f%s", i, tStr, prevDir, stDir, st, closes[i], mark)
 	}
 	log.Println("=== dir 追踪结束 ===")
+}
+
+// debugMoodenAlign TV vs Go 对齐诊断：逐 bar 输出多/空条件，定位 8h 偏移根因
+func debugMoodenAlign(klines []binance.Kline, start int) {
+	highs, lows, closes, volumes := klineToSlices(klines)
+	n := len(closes)
+	targets := []struct {
+		label string
+		year  int
+		month int
+		day   int
+		hFrom int
+		hTo   int
+	}{
+		{"12-29 多底仓 TV=03:00条件→04:00fill", 2025, 12, 29, 0, 14},
+		{"02-11 空底仓 TV=05:00条件→06:00fill", 2026, 2, 11, 4, 16},
+	}
+	for _, tgt := range targets {
+		log.Printf("\n=== MOODENG 对齐诊断: %s ===", tgt.label)
+		log.Printf("  bar idx | OpenTime(UTC) | C | UB | EMA | ADX | base | longOK shortOK")
+		found := 0
+		for i := start; i < n; i++ {
+			t := time.UnixMilli(klines[i].OpenTime).UTC()
+			if t.Year() != tgt.year || t.Month() != time.Month(tgt.month) || t.Day() != tgt.day {
+				continue
+			}
+			found++
+			if t.Hour() < tgt.hFrom || t.Hour() > tgt.hTo {
+				continue
+			}
+			upperBand := indicatorAtBar(highs, n, i, func(h []float64) float64 { return indicator.Highest(h, DonchianLen, 1) })
+			ema := indicatorAtBar(closes, n, i, func(c []float64) float64 { return indicator.EMA(c, EMATrendLen, 0) })
+			adx, adxPrev := dmiAtBar(highs, lows, closes, i)
+			volMA := indicatorAtBar(volumes, n, i, func(v []float64) float64 { return indicator.SMA(v, VolMAPeriod, 0) })
+			base := adx > float64(ADXLimit) && adx > adxPrev && volMA > 0
+			longOK := closes[i] > upperBand && closes[i] > ema && base
+			lowerBand := indicatorAtBar(lows, n, i, func(l []float64) float64 { return indicator.Lowest(l, DonchianLen, 1) })
+			rsi := indicatorAtBar(closes, n, i, func(c []float64) float64 { return indicator.RSI(c, RSIPeriod, 0) })
+			shortOK := closes[i] < lowerBand && closes[i] < ema && rsi < 45 && base
+			mark := ""
+			if tgt.month == 12 && t.Hour() == 3 {
+				mark = " <-- TV多底仓条件bar"
+			} else if tgt.month == 2 && t.Hour() == 5 {
+				mark = " <-- TV空底仓条件bar"
+			}
+			log.Printf("  [%d] %s | C=%.4f UB=%.4f EMA=%.4f ADX=%.1f base=%v | longOK=%v shortOK=%v%s",
+				i, t.Format("01-02 15:04"), closes[i], upperBand, ema, adx, base, longOK, shortOK, mark)
+		}
+		if found == 0 {
+			log.Printf("  (未找到 %d-%02d-%02d 的 bar，请检查数据范围)", tgt.year, tgt.month, tgt.day)
+		}
+		log.Println("=== 若 Go 的 longOK/shortOK 首次 true 比 TV 晚 8 bar，需查指标/索引 ===")
+	}
+	debugMoodenLongExit(klines, start)
+	debugMooden0114LongExit(klines, start) // 01-13/14 多头出场：TV 0.08249 vs Go 0.0871
+}
+
+// debugMoodenLongExit TV 12-29 多底仓 04:00 入场、12:00 出场 @0.07108；Go 在 01-01 12:00 才出场
+func debugMoodenLongExit(klines []binance.Kline, start int) {
+	highs, lows, closes, _ := klineToSlices(klines)
+	n := len(closes)
+	// 重放至 12-29 03:00（条件 bar）取得多仓，fill 在 04:00；不继续执行以免触发出场
+	store := NewPositionStore()
+	adxLim, adxRising := ADXLimit, true
+	var idxCond int = -1
+	for i := start; i < n; i++ {
+		t := time.UnixMilli(klines[i].OpenTime).UTC()
+		if t.Year() == 2025 && t.Month() == 12 && t.Day() == 29 && t.Hour() == 3 {
+			idxCond = i
+			break
+		}
+	}
+	if idxCond < 0 {
+		log.Printf("debugMoodenLongExit: 未找到 12-29 03:00 bar")
+		return
+	}
+	lastCmdBar := -1
+	for i := start; i <= idxCond; i++ {
+		canExecute := i > lastCmdBar
+		sigs := check1HLongAtBar("MOODENGUSDT", klines, i, store, "1H", canExecute)
+		executed := false
+		for _, s := range sigs {
+			if s.Type == SignalLongMain || s.Type == SignalLongAdd {
+				lastCmdBar = i
+				executed = true
+			}
+		}
+		canExecuteShort := canExecute && !executed
+		_ = checkShortAtBar("MOODENGUSDT", klines, i, store, "1H", adxLim, adxRising, canExecuteShort)
+	}
+	pos := store.GetLong("MOODENGUSDT")
+	if pos == nil {
+		log.Printf("debugMoodenLongExit: 12-29 03:00 未触发多底仓，检查 longOK")
+		return
+	}
+	// 从 12-29 05:00 到 12-30 逐 bar 模拟 high_marker、l_stop、low
+	log.Printf("\n=== MOODENG 12-29 多头出场追踪（TV 应在 12:00 出场 @0.07108）===")
+	log.Printf("  条件 bar idx=%d 03:00, fill bar idx=%d 04:00, avg=%.4f high_marker初值=%.4f", idxCond, idxCond+1, pos.AvgPrice, pos.HighSinceEntry)
+	pos2 := &Position{HighSinceEntry: pos.HighSinceEntry, AvgPrice: pos.AvgPrice}
+	for i := idxCond + 1; i < n && i <= idxCond+20; i++ {
+		t := time.UnixMilli(klines[i].OpenTime).UTC()
+		if t.Month() != 12 || t.Day() != 29 {
+			if t.Month() == 12 && t.Day() == 30 && t.Hour() > 12 {
+				break
+			}
+		}
+		highNow := highs[i]
+		lowNow := lows[i]
+		if highNow > pos2.HighSinceEntry {
+			pos2.HighSinceEntry = highNow
+		}
+		stLong := stAtBar(highs, lows, closes, i, STFactorLong)
+		trailStop := pos2.HighSinceEntry * (1 - LongTrailPct)
+		if stLong > 0 {
+			trailStop = math.Max(stLong, trailStop)
+		}
+		hit := lowNow < trailStop
+		log.Printf("  [%d] %s | H=%.4f high_marker=%.4f st_long=%.4f l_stop=%.4f L=%.4f hit=%v",
+			i, t.Format("01-02 15:04"), highNow, pos2.HighSinceEntry, stLong, trailStop, lowNow, hit)
+		if hit {
+			log.Printf("  => 应在 %s 出场 @%.4f (TV=12-29 12:00 @0.07108)", t.Format("01-02 15:04"), trailStop)
+			break
+		}
+	}
+	log.Println("=== MOODENG 出场追踪结束 ===")
+}
+
+// debugMooden0114LongExit 01-13/14 多头：TV 出场 01-14 22:00 @0.08249，Go 0.0871；逐 bar 追踪 high_marker/st_long/l_stop
+func debugMooden0114LongExit(klines []binance.Kline, start int) {
+	highs, lows, closes, _ := klineToSlices(klines)
+	n := len(closes)
+	// 找 01-14 22:00 bar（UTC）
+	store := NewPositionStore()
+	adxLim, adxRising := ADXLimit, true
+	lastCmdBar := -1
+	var idxExit int = -1
+	for i := start; i < n; i++ {
+		t := time.UnixMilli(klines[i].OpenTime).UTC()
+		if t.Year() == 2026 && t.Month() == 1 && t.Day() == 14 && t.Hour() == 22 {
+			idxExit = i
+			break
+		}
+	}
+	if idxExit < 0 {
+		log.Printf("debugMooden0114LongExit: 未找到 01-14 22:00 bar, n=%d", n)
+		return
+	}
+	// 只重放到 22:00 前一 bar，避免触发 exit 清空仓位
+	for i := start; i < idxExit; i++ {
+		canExecute := i > lastCmdBar
+		sigs := check1HLongAtBar("MOODENGUSDT", klines, i, store, "1H", canExecute)
+		executed := false
+		for _, s := range sigs {
+			if s.Type == SignalLongMain || s.Type == SignalLongAdd {
+				lastCmdBar = i
+				executed = true
+			}
+			if s.Type == SignalLongExit {
+				// 其他多头出场，继续重放；只关心 01-13/14 的仓
+			}
+		}
+		canExecuteShort := canExecute && !executed
+		_ = checkShortAtBar("MOODENGUSDT", klines, i, store, "1H", adxLim, adxRising, canExecuteShort)
+	}
+	pos := store.GetLong("MOODENGUSDT")
+	if pos == nil {
+		log.Printf("debugMooden0114LongExit: 重放至 01-14 21:00 后无多头仓（可能已提前出场）")
+		return
+	}
+	log.Printf("\n=== MOODENG 01-14 多头出场追踪（TV 01-14 22:00 @0.08249，Go 当前 @0.0871）===")
+	log.Printf("  底仓 01-13 22:00 fill, 加仓 01-13 23:00 fill; avg=%.4f", pos.AvgPrice)
+	// 从 01-13 23:00 起逐 bar 模拟（加仓 fill 在 23:00 open，23:00 bar 上 high_marker 重置为该 bar high）
+	pos2 := &Position{AvgPrice: pos.AvgPrice, AddedLastBar: true}
+	idxStart := idxExit - 24
+	if idxStart < start {
+		idxStart = start
+	}
+	for i := start; i < idxExit; i++ {
+		t := time.UnixMilli(klines[i].OpenTime).UTC()
+		if t.Year() == 2026 && t.Month() == 1 && t.Day() == 13 && t.Hour() == 23 {
+			idxStart = i
+			break
+		}
+	}
+	for i := idxStart; i <= idxExit; i++ {
+		t := time.UnixMilli(klines[i].OpenTime).UTC()
+		highNow := highs[i]
+		lowNow := lows[i]
+		if pos2.AddedLastBar {
+			pos2.HighSinceEntry = highNow
+			pos2.AddedLastBar = false
+		} else if highNow > pos2.HighSinceEntry {
+			pos2.HighSinceEntry = highNow
+		}
+		stLong := stAtBar(highs, lows, closes, i, STFactorLong)
+		trailStop := pos2.HighSinceEntry * (1 - LongTrailPct)
+		if stLong > 0 {
+			trailStop = math.Max(stLong, trailStop)
+		}
+		hit := lowNow < trailStop
+		k := klines[i]
+		mark := ""
+		if t.Day() == 14 && t.Hour() == 22 {
+			mark = fmt.Sprintf(" | (O+C)/2=%.4f TV=0.08249", (k.Open+k.Close)/2)
+		}
+		log.Printf("  [%d] %s | H=%.4f hm=%.4f st=%.4f l_stop=%.4f L=%.4f hit=%v%s",
+			i, t.Format("01-02 15:04"), highNow, pos2.HighSinceEntry, stLong, trailStop, lowNow, hit, mark)
+		if hit {
+			log.Printf("  => Go 出场 @%.4f | TV 出场 @0.08249 差异=%.4f (可能: st_long/数据不同 或 TV fill 用 bar close/typical price)", trailStop, trailStop-0.08249)
+			break
+		}
+		// 模拟加仓：01-13 22:00 条件 bar 满足，23:00 fill；下一 bar(23:00) 开始时 AddedLastBar=true
+		if t.Year() == 2026 && t.Month() == 1 && t.Day() == 13 && t.Hour() == 22 {
+			atrVal := atrAtBar(highs, lows, closes, i)
+			if closes[i] > pos2.AvgPrice+atrVal {
+				pos2.AddedLastBar = true
+			}
+		}
+	}
+	log.Println("=== 01-14 出场追踪结束 ===")
+}
+
+// debugSomiAlign TV 空底仓 12-22 20:00、空加仓 12-23 04:00；Go 为 07:00+20:00，逐 bar 追查根因
+func debugSomiAlign(klines []binance.Kline, start int) {
+	highs, lows, closes, volumes := klineToSlices(klines)
+	n := len(closes)
+	store := NewPositionStore()
+	adxLim, adxRising := ADXLimit, true
+	lastCmdBar := -1
+	// 找到 12-21 00:00 到 12-24 12:00 的 bar 范围
+	var idxFrom, idxTo int = -1, -1
+	for i := start; i < n; i++ {
+		t := time.UnixMilli(klines[i].OpenTime).UTC()
+		if t.Year() == 2025 && t.Month() == 12 && t.Day() == 21 && t.Hour() == 0 {
+			idxFrom = i
+		}
+		if t.Year() == 2025 && t.Month() == 12 && t.Day() == 24 && t.Hour() == 12 {
+			idxTo = i
+			break
+		}
+	}
+	if idxFrom < 0 || idxTo < 0 {
+		log.Printf("debugSomiAlign: 未找到 12-21~12-24 bar 范围")
+		return
+	}
+	log.Printf("\n=== SOMI 12-21~12-24 空单条件追踪（TV: 底仓 12-22 20:00 fill=条件 19:00, 加仓 12-23 04:00 fill=条件 03:00）===")
+	log.Printf("  bar | time(UTC)     | C      LB      EMA    RSI  base | shortMainOK canExec longExec | 信号")
+	log.Printf("  " + strings.Repeat("-", 95))
+	for i := start; i <= idxTo; i++ {
+		t := time.UnixMilli(klines[i].OpenTime).UTC()
+		canExecute := i > lastCmdBar
+		sigs := check1HLongAtBar("SOMIUSDT", klines, i, store, "1H", canExecute)
+		executed := false
+		for _, s := range sigs {
+			if s.Type == SignalLongMain || s.Type == SignalLongAdd {
+				lastCmdBar = i
+				executed = true
+			}
+		}
+		canExecuteShort := canExecute && !executed
+		shortSigs := checkShortAtBar("SOMIUSDT", klines, i, store, "1H", adxLim, adxRising, canExecuteShort)
+		for _, s := range shortSigs {
+			if s.Type == SignalShortMain || s.Type == SignalShortAdd {
+				lastCmdBar = i
+			}
+		}
+		// 计算条件（不依赖 store 的 pos，用于显示）
+		lowerBand := indicatorAtBar(lows, n, i, func(l []float64) float64 { return indicator.Lowest(l, DonchianLen, 1) })
+		ema := indicatorAtBar(closes, n, i, func(c []float64) float64 { return indicator.EMA(c, EMATrendLen, 0) })
+		adx, adxPrev := dmiAtBar(highs, lows, closes, i)
+		volMA := indicatorAtBar(volumes, n, i, func(v []float64) float64 { return indicator.SMA(v, VolMAPeriod, 0) })
+		base := adx > float64(ADXLimit) && adx > adxPrev && volMA > 0
+		rsi := indicatorAtBar(closes, n, i, func(c []float64) float64 { return indicator.RSI(c, RSIPeriod, 0) })
+		shortMainOK := closes[i] < lowerBand && closes[i] < ema && rsi < 45 && base
+		// 加仓条件（若有仓）
+		pos := store.GetShort("SOMIUSDT")
+		addOK := false
+		if pos != nil && pos.AddQty == 0 {
+			atrVal := atrAtBar(highs, lows, closes, i)
+			addOK = closes[i] < pos.AvgPrice-atrVal
+		}
+		sigStr := ""
+		for _, s := range shortSigs {
+			if s.Type == SignalShortMain {
+				sigStr = "空底仓"
+			} else if s.Type == SignalShortAdd {
+				sigStr = "空加仓"
+			}
+		}
+		if i >= idxFrom && i <= idxTo {
+			log.Printf("  %4d | %s | %.4f %.4f %.4f %.1f %v | mainOK=%v canExec=%v longExec=%v addOK=%v | %s",
+				i, t.Format("01-02 15:04"), closes[i], lowerBand, ema, rsi, base, shortMainOK, canExecuteShort, executed, addOK, sigStr)
+		}
+	}
+	log.Println("  " + strings.Repeat("-", 95))
+	log.Println("  若 Go 在 12-22 06:00/07:00 触发空底仓而 TV 在 19:00/20:00，检查: 1)Binance vs TV OHLC 2)指标计算 3)can_execute")
+	log.Println("  === SOMI 诊断结束 ===")
+}
+
+// debugSomiLongAlign TV 多底仓 12-27 09:00、多加仓 12-29 01:00；Go 为 08:00+10:00，逐 bar 追查
+func debugSomiLongAlign(klines []binance.Kline, start int) {
+	highs, lows, closes, volumes := klineToSlices(klines)
+	n := len(closes)
+	store := NewPositionStore()
+	adxLim, adxRising := ADXLimit, true
+	lastCmdBar := -1
+	tradingStartMs := time.Date(2025, 12, 22, 19, 0, 0, 0, time.UTC).UnixMilli()
+	var idxFrom, idxTo int = -1, -1
+	for i := start; i < n; i++ {
+		t := time.UnixMilli(klines[i].OpenTime).UTC()
+		if t.Year() == 2025 && t.Month() == 12 && t.Day() == 26 && t.Hour() == 0 {
+			idxFrom = i
+		}
+		if t.Year() == 2025 && t.Month() == 12 && t.Day() == 30 && t.Hour() == 0 {
+			idxTo = i
+			break
+		}
+	}
+	if idxFrom < 0 {
+		idxFrom = start
+	}
+	if idxTo < 0 {
+		idxTo = n - 1
+	}
+	log.Printf("\n=== SOMI 多头 12-26~12-30 条件追踪（TV: 底仓 12-27 09:00 fill=条件08:00, 加仓 12-29 01:00 fill=条件00:00）===")
+	log.Printf("  bar | time(UTC)     | C      UB      EMA    base | longMainOK canExec | 信号")
+	log.Printf("  " + strings.Repeat("-", 95))
+	tradingStartApplied := false
+	for i := start; i <= idxTo; i++ {
+		if klines[i].OpenTime >= tradingStartMs && !tradingStartApplied {
+			store.Clear()
+			lastCmdBar = -1
+			tradingStartApplied = true
+		}
+		canExecute := i > lastCmdBar
+		sigs := check1HLongAtBar("SOMIUSDT", klines, i, store, "1H", canExecute)
+		executed := false
+		for _, s := range sigs {
+			if s.Type == SignalLongMain || s.Type == SignalLongAdd {
+				lastCmdBar = i
+				executed = true
+			}
+		}
+		_ = checkShortAtBar("SOMIUSDT", klines, i, store, "1H", adxLim, adxRising, canExecute && !executed)
+		upperBand := indicatorAtBar(highs, n, i, func(h []float64) float64 { return indicator.Highest(h, DonchianLen, 1) })
+		ema := indicatorAtBar(closes, n, i, func(c []float64) float64 { return indicator.EMA(c, EMATrendLen, 0) })
+		adx, adxPrev := dmiAtBar(highs, lows, closes, i)
+		volMA := indicatorAtBar(volumes, n, i, func(v []float64) float64 { return indicator.SMA(v, VolMAPeriod, 0) })
+		base := adx > float64(ADXLimit) && adx > adxPrev && volMA > 0
+		longMainOK := closes[i] > upperBand && closes[i] > ema && base
+		pos := store.GetLong("SOMIUSDT")
+		addOK := false
+		if pos != nil && pos.AddQty == 0 {
+			atrVal := atrAtBar(highs, lows, closes, i)
+			addOK = closes[i] > pos.AvgPrice+atrVal
+		}
+		sigStr := ""
+		for _, s := range sigs {
+			if s.Type == SignalLongMain {
+				sigStr = "多底仓"
+			} else if s.Type == SignalLongAdd {
+				sigStr = "多加仓"
+			}
+		}
+		if i >= idxFrom && i <= idxTo {
+			t := time.UnixMilli(klines[i].OpenTime).UTC()
+			log.Printf("  %4d | %s | %.4f %.4f %.4f %v | mainOK=%v addOK=%v canExec=%v | %s",
+				i, t.Format("01-02 15:04"), closes[i], upperBand, ema, base, longMainOK, addOK, canExecute, sigStr)
+		}
+	}
+	log.Println("  " + strings.Repeat("-", 95))
+	log.Println("  === SOMI 多头诊断结束 ===")
+}
+
+// debugExportIndicators 导出关键 bar 的 O/H/L/C 及指标，供与 TV 逐 bar 对照
+// TV 交易时间（UTC）：12-29 03/04/12, 12-31 12/13/16/17, 01-01 05/06/17/18/22/23, ...
+func debugExportIndicators(klines []binance.Kline, start int) {
+	highs, lows, closes, _ := klineToSlices(klines)
+	n := len(closes)
+	// TV 交易涉及的关键小时（UTC）
+	targets := []struct {
+		month time.Month
+		day   int
+		hours []int
+	}{
+		{12, 29, []int{2, 3, 4, 11, 12}},
+		{12, 31, []int{12, 13, 16, 17}},
+		{1, 1, []int{5, 6, 17, 18, 22, 23}},
+		{1, 13, []int{21, 22, 23}},
+		{1, 14, []int{21, 22}},
+		{1, 15, []int{2, 3, 4, 20, 21}},
+		{1, 18, []int{12, 13, 22, 23}},
+		{1, 19, []int{11, 12}},
+		{2, 11, []int{5, 6, 7, 12, 13}},
+	}
+	hourSet := make(map[string]bool)
+	for _, t := range targets {
+		y := 2026
+		if t.month == 12 {
+			y = 2025
+		}
+		for _, h := range t.hours {
+			key := fmt.Sprintf("%d-%02d-%02d %02d:00", y, t.month, t.day, h)
+			hourSet[key] = true
+		}
+	}
+	log.Println("\n=== 指标导出（与 TV 逐 bar 对照，时间 UTC）===")
+	log.Println("  time(UTC)      | O       H       L       C       | UB      LB      EMA     ADX   RSI  | st_long st_short")
+	log.Println("  " + strings.Repeat("-", 95))
+	for i := start; i < n; i++ {
+		t := time.UnixMilli(klines[i].OpenTime).UTC()
+		key := t.Format("2006-01-02 15:04")
+		if !hourSet[key] {
+			continue
+		}
+		ub := indicatorAtBar(highs, n, i, func(h []float64) float64 { return indicator.Highest(h, DonchianLen, 1) })
+		lb := indicatorAtBar(lows, n, i, func(l []float64) float64 { return indicator.Lowest(l, DonchianLen, 1) })
+		ema := indicatorAtBar(closes, n, i, func(c []float64) float64 { return indicator.EMA(c, EMATrendLen, 0) })
+		_, _, adx := indicator.DMI(highs[:i+1], lows[:i+1], closes[:i+1], DMIPeriod, DMIPeriod, 0)
+		rsi := indicatorAtBar(closes, n, i, func(c []float64) float64 { return indicator.RSI(c, RSIPeriod, 0) })
+		stLong := stAtBar(highs, lows, closes, i, STFactorLong)
+		stShort := stAtBar(highs, lows, closes, i, STFactorShort)
+		k := klines[i]
+		log.Printf("  %s | %.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.1f %.1f | %.4f %.4f",
+			t.Format("01-02 15:04"), k.Open, k.High, k.Low, k.Close,
+			ub, lb, ema, adx, rsi, stLong, stShort)
+	}
+	log.Println("  " + strings.Repeat("-", 95))
+	log.Println("  TV 图表添加 plot(ub)、plot(lb)、plot(ema) 可逐 bar 对照 UB/LB/EMA")
+	log.Println("  === 导出结束 ===")
 }
 
 // debugShortBars 输出最近 cnt 根 K 的空单条件，便于与 TV 对照（时间为 UTC）
@@ -1179,7 +1646,7 @@ func trimToCount(all []*Signal, count int) []*Signal {
 	return all[len(all)-count:]
 }
 
-func check1HLongAtBar(symbol string, klines []binance.Kline, idx int, store *PositionStore, tf string) []*Signal {
+func check1HLongAtBar(symbol string, klines []binance.Kline, idx int, store *PositionStore, tf string, canExecute bool) []*Signal {
 	highs, lows, closes, volumes := klineToSlices(klines)
 	n := len(closes)
 	if idx >= n {
@@ -1198,10 +1665,10 @@ func check1HLongAtBar(symbol string, klines []binance.Kline, idx int, store *Pos
 	stLongForExit := stAtBar(highs, lows, closes, idx, STFactorLong)
 
 	if pos == nil {
-		// Pine: if (close > upper_band and close > ema_trend and base_filters and strategy.position_size == 0)
+		// Pine: if (can_execute and close > upper_band and close > ema_trend and base_filters and strategy.position_size == 0)
 		//       strategy.entry(...) — 条件当前 bar close，fill 下一 bar open
 		// upper_band = ta.highest(high, donchian_len)[1] 即前一 bar 的 highest
-		if idx+1 < n {
+		if canExecute && idx+1 < n {
 			upperBand := indicatorAtBar(highs, n, idx, func(h []float64) float64 { return indicator.Highest(h, DonchianLen, 1) })
 			adx, adxPrev := dmiAtBar(highs, lows, closes, idx)
 			volMA := indicatorAtBar(volumes, n, idx, func(v []float64) float64 { return indicator.SMA(v, VolMAPeriod, 0) })
@@ -1218,24 +1685,44 @@ func check1HLongAtBar(symbol string, klines []binance.Kline, idx int, store *Pos
 					}
 				}
 				signals = append(signals, &Signal{Symbol: symbol, Type: SignalLongMain, Price: fillPrice, Timeframe: tf, Extra: "突破 Donchian 上轨"})
-				store.SetLong(symbol, &Position{Symbol: symbol, Direction: "long", AvgPrice: fillPrice, MainQty: 1, HighSinceEntry: highs[idx+1], Timeframe: tf})
+				store.SetLong(symbol, &Position{Symbol: symbol, Direction: "long", AvgPrice: fillPrice, MainQty: 1, HighSinceEntry: highs[idx+1], Timeframe: tf, EntryBarIndex: idx + 1})
 			}
 		}
 	} else {
-		if highNow > pos.HighSinceEntry {
+		// Pine: 在 bar N 结束时下 exit 单，stop=l_stop(N)；bar N+1 内 low 触及即成交于 l_stop(N)
+		// 故判断触发时用本 bar 的 low，fill 价用前一 bar 的 l_stop（与 TV 一致）
+		prevHighMarker := pos.HighSinceEntry
+		prevStLong := 0.0
+		if idx > 0 {
+			prevStLong = stAtBar(highs, lows, closes, idx-1, STFactorLong)
+		}
+		prevLStop := prevHighMarker * (1 - LongTrailPct)
+		if prevStLong > 0 {
+			prevLStop = math.Max(prevStLong, prevLStop)
+		}
+		// Pine: high_marker := strategy.position_size > strategy.position_size[1] ? high : math.max(nz(high_marker, high), high)
+		// 加仓 bar 重置为当前 high，否则取 max
+		if pos.AddedLastBar {
+			pos.HighSinceEntry = highNow
+			pos.AddedLastBar = false
+		} else if highNow > pos.HighSinceEntry {
 			pos.HighSinceEntry = highNow
 		}
-		// Pine: stop = math.max(st_long, high_since_entry * (1 - long_trail_percent))
-		// st_long 高于价（downtrend）时非有效止损位，仅 st_long<close 时参与 max
+		// Pine: l_stop = math.max(st_long, high_marker * (1 - long_trail_percent)) 无条件取 max
 		trailStop := pos.HighSinceEntry * (1 - LongTrailPct)
-		if stLongForExit > 0 && stLongForExit < closeNow {
+		if stLongForExit > 0 {
 			trailStop = math.Max(stLongForExit, trailStop)
 		}
-		// Pine strategy.exit：bar 内 low 触及 stop 即触发
-		if lowNow < trailStop {
-			// 触及 stop 时以 stop 价成交
-			pnlPct := (trailStop - pos.AvgPrice) / pos.AvgPrice * 100
-			signals = append(signals, &Signal{Symbol: symbol, Type: SignalLongExit, Price: trailStop, Timeframe: tf, Extra: "跟踪止盈 " + formatPct(pnlPct)})
+		// 触发条件与 fill：本 bar low 触及前一 bar 的 l_stop 时，成交于 prevLStop（与 TV 一致）
+		// 首 bar 持仓时用当前 trailStop；进场 bar 不检查出场（exit 单在 bar close 才下）
+		triggerStop := trailStop
+		if idx > 0 && prevLStop > 0 {
+			triggerStop = prevLStop
+		}
+		if idx != pos.EntryBarIndex && idx != pos.AddBarIndex && lowNow < triggerStop {
+			fillPrice := triggerStop
+			pnlPct := (fillPrice - pos.AvgPrice) / pos.AvgPrice * 100
+			signals = append(signals, &Signal{Symbol: symbol, Type: SignalLongExit, Price: fillPrice, Timeframe: tf, Extra: "跟踪止盈 " + formatPct(pnlPct)})
 			store.SetLong(symbol, nil)
 			return signals
 		}
@@ -1243,8 +1730,8 @@ func check1HLongAtBar(symbol string, klines []binance.Kline, idx int, store *Pos
 		if pos.AddQty > 0 {
 			opentrades = 2
 		}
-		// Pine: close > avg + atr 条件当前 bar close，fill 下一 bar open
-		if opentrades < 2 && idx+1 < n {
+		// Pine: can_execute and close > avg + atr 条件当前 bar close，fill 下一 bar open
+		if canExecute && opentrades < 2 && idx+1 < n {
 			atrVal := atrAtBar(highs, lows, closes, idx)
 			if closeNow > pos.AvgPrice+atrVal {
 				addPrice := klines[idx+1].Open
@@ -1252,6 +1739,8 @@ func check1HLongAtBar(symbol string, klines []binance.Kline, idx int, store *Pos
 				totalQty := pos.MainQty + pos.AddQty + 1
 				pos.AvgPrice = (pos.AvgPrice*(pos.MainQty+pos.AddQty) + addPrice) / totalQty
 				pos.AddQty++
+				pos.AddedLastBar = true   // 下一 bar 重置 high_marker
+				pos.AddBarIndex = idx + 1 // 加仓 fill bar，该 bar 不检查出场（与 TV 一致）
 			}
 		}
 		store.SetLong(symbol, pos)
@@ -1259,7 +1748,7 @@ func check1HLongAtBar(symbol string, klines []binance.Kline, idx int, store *Pos
 	return signals
 }
 
-func checkShortAtBar(symbol string, klines []binance.Kline, idx int, store *PositionStore, tf string, adxLim int, adxRising bool) []*Signal {
+func checkShortAtBar(symbol string, klines []binance.Kline, idx int, store *PositionStore, tf string, adxLim int, adxRising bool, canExecute bool) []*Signal {
 	if adxLim <= 0 {
 		adxLim = ADXLimit
 	}
@@ -1288,69 +1777,74 @@ func checkShortAtBar(symbol string, klines []binance.Kline, idx int, store *Posi
 	pos := store.GetShort(symbol)
 
 	if pos == nil {
-		// Pine: close < lower_band and close < ema_trend and rsi < 45 and close < open and base_filters
-		//       strategy.entry(...) — 条件当前 bar close，fill 下一 bar open
-		// lower_band = ta.lowest(low, donchian_len)[1] 即前一 bar 的 lowest
-		if idx+1 < n {
+		// Pine v36: can_execute and close < lower_band and close < ema_trend and rsi < 45 and base_filters（无阴线）
+		// strategy.entry(...) — 条件当前 bar close，fill 下一 bar open
+		if canExecute && idx+1 < n {
 			lowerBand := indicatorAtBar(lows, n, idx, func(l []float64) float64 { return indicator.Lowest(l, DonchianLen, 1) })
-			shortOK := closeNow < lowerBand && closeNow < emaTrend && rsi < 45 && closeNow < klines[idx].Open && baseFilters
+			shortOK := closeNow < lowerBand && closeNow < emaTrend && rsi < 45 && baseFilters
 			if shortOK {
 				if store.HasLong(symbol) {
 					return signals
 				}
 				fillPrice := klines[idx+1].Open
 				signals = append(signals, &Signal{Symbol: symbol, Type: SignalShortMain, Price: fillPrice, Timeframe: tf, Extra: fmt.Sprintf("跌破 Donchian 下轨 下轨=%.4f", lowerBand)})
-				store.SetShort(symbol, &Position{Symbol: symbol, Direction: "short", AvgPrice: fillPrice, MainQty: 1, Timeframe: tf})
+				store.SetShort(symbol, &Position{Symbol: symbol, Direction: "short", AvgPrice: fillPrice, MainQty: 1, Timeframe: tf, EntryBarIndex: idx + 1})
 				return signals
 			}
 		}
 	} else {
-		// Pine 顺序：恐慌 → 出场 → 加仓（与 signal.go 一致）
-		// Pine: if (rsi < panic_rsi_limit and not main_half_closed) strategy.close(50%)
-		if rsi < float64(PanicRSILimit) && !pos.MainHalfClosed {
-			signals = append(signals, &Signal{Symbol: symbol, Type: SignalShortPanic, Price: closeNow, Timeframe: tf, Extra: "恐慌收割 50%"})
-			pos.MainHalfClosed = true
-			pos.AddHalfClosed = true
-		}
-		// 空出场：Pine strategy.exit 用 bar 内价，high 突破 stop 即触发
-		stShort, stDir := stAndDirAtBar(highs, lows, closes, idx, STFactorShort)
-		prevDir := -2
-		if idx > 0 {
-			_, prevDir = stAndDirAtBar(highs, lows, closes, idx-1, STFactorShort)
-		}
-		highNow := highs[idx]
-		// 情况 A: 本 bar 仍在 downtrend 且 high 突破上轨
-		if stDir == -1 && highNow > stShort {
-			pnlPct := (pos.AvgPrice - stShort) / pos.AvgPrice * 100
-			signals = append(signals, &Signal{Symbol: symbol, Type: SignalShortExit, Price: stShort, Timeframe: tf, Extra: "SuperTrend 止损 " + formatPct(pnlPct)})
-			store.SetShort(symbol, nil)
-			return signals
-		}
-		// 情况 B: 本 bar 发生 flip (dir -1→1)，说明 close 突破了上轨，应出场
-		if prevDir == -1 && stDir == 1 {
-			pnlPct := (pos.AvgPrice - closeNow) / pos.AvgPrice * 100
-			signals = append(signals, &Signal{Symbol: symbol, Type: SignalShortExit, Price: closeNow, Timeframe: tf, Extra: "SuperTrend 止损(flip) " + formatPct(pnlPct)})
-			store.SetShort(symbol, nil)
-			return signals
-		}
-		// 情况 C: 前 bar 触发（前 bar high 突破 prevST），下一 bar open 成交
-		if idx > 0 {
-			prevST, _ := stAndDirAtBar(highs, lows, closes, idx-1, STFactorShort)
-			prevHigh := highs[idx-1]
-			if prevDir == -1 && prevHigh > prevST {
-				exitPrice := klines[idx].Open
-				pnlPct := (pos.AvgPrice - exitPrice) / pos.AvgPrice * 100
-				signals = append(signals, &Signal{Symbol: symbol, Type: SignalShortExit, Price: exitPrice, Timeframe: tf, Extra: "SuperTrend 止损 " + formatPct(pnlPct)})
+		// 进场 bar、加仓 bar 不检查出场：Pine 在 bar N close 下 exit 单，订单在 bar N+1 内才生效；开仓/加仓 fill 在 idx+1 open，故该 bar 无新 exit 单
+		if idx != pos.EntryBarIndex && idx != pos.AddBarIndex {
+			// Pine v36 无空恐慌收割（RSI<20 平 50%），仅 SuperTrend 出场
+			// 空出场：与多头一致，strategy.exit 在 bar N 结束下单 stop=st_short(N)，bar N+1 内 high 触及即成交于 st_short(N)
+			// 故触发用本 bar high，fill 价用前一 bar 的 st_short
+			stShort, stDir := stAndDirAtBar(highs, lows, closes, idx, STFactorShort)
+			prevStShort := 0.0
+			prevDir := -2
+			if idx > 0 {
+				prevStShort, prevDir = stAndDirAtBar(highs, lows, closes, idx-1, STFactorShort)
+			}
+			highNow := highs[idx]
+			// 情况 A: 本 bar high 触及前一 bar 的 st_short。仅当 prevDir==-1 时 st_short 为上轨才有意义；prevDir!=1 时 st_short 为下轨，high>下轨几乎恒成立会误平空。
+			if prevDir == -1 {
+				effectiveStop := prevStShort
+				if effectiveStop <= 0 {
+					effectiveStop = stShort
+				}
+				if highNow > effectiveStop {
+					pnlPct := (pos.AvgPrice - effectiveStop) / pos.AvgPrice * 100
+					signals = append(signals, &Signal{Symbol: symbol, Type: SignalShortExit, Price: effectiveStop, Timeframe: tf, Extra: "SuperTrend 止损 " + formatPct(pnlPct)})
+					store.SetShort(symbol, nil)
+					return signals
+				}
+			}
+			// 情况 B: 本 bar 发生 flip (dir -1→1)，说明 close 突破了上轨，应出场
+			if prevDir == -1 && stDir == 1 {
+				pnlPct := (pos.AvgPrice - closeNow) / pos.AvgPrice * 100
+				signals = append(signals, &Signal{Symbol: symbol, Type: SignalShortExit, Price: closeNow, Timeframe: tf, Extra: "SuperTrend 止损(flip) " + formatPct(pnlPct)})
 				store.SetShort(symbol, nil)
 				return signals
 			}
+			// 情况 C: 前 bar 触发，本 bar 成交。订单在 idx-2 结束时下 stop=st_short(idx-2)，idx-1 内 high 触及即成交。TV 通常用 stop 价作为 fill，故用 prevPrevST 而非 open。
+			// 须 idx-2 >= EntryBarIndex 才有该订单（idx-2 close 时已持仓）
+			if idx >= 2 && idx-2 >= pos.EntryBarIndex {
+				prevPrevST, prevPrevDir := stAndDirAtBar(highs, lows, closes, idx-2, STFactorShort)
+				prevHigh := highs[idx-1]
+				if prevPrevDir == -1 && prevPrevST > 0 && prevHigh > prevPrevST {
+					exitPrice := prevPrevST
+					pnlPct := (pos.AvgPrice - exitPrice) / pos.AvgPrice * 100
+					signals = append(signals, &Signal{Symbol: symbol, Type: SignalShortExit, Price: exitPrice, Timeframe: tf, Extra: "SuperTrend 止损(前bar触及) " + formatPct(pnlPct)})
+					store.SetShort(symbol, nil)
+					return signals
+				}
+			}
 		}
-		// 空加仓：Pine close < avg - atr 条件当前 bar close，fill 下一 bar open
+		// 空加仓：Pine can_execute and close < avg - atr 条件当前 bar close，fill 下一 bar open
 		opentrades := 1
 		if pos.AddQty > 0 {
 			opentrades = 2
 		}
-		if opentrades < 2 && idx+1 < n {
+			if canExecute && opentrades < 2 && idx+1 < n {
 			atrVal := atrAtBar(highs, lows, closes, idx)
 			if closeNow < pos.AvgPrice-atrVal {
 				addPrice := klines[idx+1].Open
@@ -1358,6 +1852,7 @@ func checkShortAtBar(symbol string, klines []binance.Kline, idx int, store *Posi
 				newAvg := (pos.AvgPrice*(pos.MainQty+pos.AddQty) + addPrice) / totalQty
 				pos.AvgPrice = newAvg
 				pos.AddQty++
+				pos.AddBarIndex = idx + 1 // 加仓 fill bar，该 bar 不检查出场（与 TV 一致）
 				signals = append(signals, &Signal{Symbol: symbol, Type: SignalShortAdd, Price: addPrice, Timeframe: tf, Extra: "加仓"})
 				store.SetShort(symbol, pos)
 				return signals

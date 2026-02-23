@@ -23,9 +23,10 @@ type Config struct {
 	TradingEnabled      bool    // 是否启用自动交易，默认 false
 	BinanceAPIKey       string  // 交易 API Key
 	BinanceAPISecret    string  // 交易 API Secret
-	MainNotionalUSDT    float64 // 底仓名义，默认 500
-	AddNotionalUSDT     float64 // 加仓名义，默认 300
-	MonitorIntervalSec  int     // 持仓监控间隔秒，默认 60（1 分钟）
+	MainNotionalUSDT       float64 // 底仓名义，默认 500
+	AddNotionalUSDT        float64 // 加仓名义，默认 300
+	ValidProfitFactorMin   float64 // 有效信号盈利因子下限，默认 2，> 此值才执行开仓
+	MonitorIntervalSec     int     // 持仓监控间隔秒，默认 60（1 分钟）
 }
 
 func Load() *Config {
@@ -95,6 +96,12 @@ func Load() *Config {
 			addNotional = f
 		}
 	}
+	validPFMin := 2.0
+	if v := os.Getenv("VALID_PROFIT_FACTOR_MIN"); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f >= 0 {
+			validPFMin = f
+		}
+	}
 	monitorInterval := 60 // 1 分钟
 	if v := os.Getenv("MONITOR_INTERVAL_SEC"); v != "" {
 		if i, err := strconv.Atoi(v); err == nil && i >= 60 && i <= 600 {
@@ -118,8 +125,9 @@ func Load() *Config {
 		TradingEnabled:      tradingEnabled,
 		BinanceAPIKey:       os.Getenv("BINANCE_API_KEY"),
 		BinanceAPISecret:    os.Getenv("BINANCE_API_SECRET"),
-		MainNotionalUSDT:    mainNotional,
-		AddNotionalUSDT:    addNotional,
-		MonitorIntervalSec: monitorInterval,
+		MainNotionalUSDT:      mainNotional,
+		AddNotionalUSDT:       addNotional,
+		ValidProfitFactorMin:  validPFMin,
+		MonitorIntervalSec:    monitorInterval,
 	}
 }

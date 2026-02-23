@@ -121,18 +121,21 @@ func formatSignalsBundle(signals []*strategy.Signal, scanTime time.Time) string 
 
 	var sb strings.Builder
 	sb.WriteString("📊 <b>信号扫描报告</b>\n")
+	sb.WriteString("有效=1440根K多空合并盈利因子>=2 · 仅有效信号执行开仓\n")
 	sb.WriteString("────────────────────\n")
 
 	if len(signals) == 0 {
 		sb.WriteString("\n")
 		sb.WriteString("本次扫描无新信号\n")
 	} else {
-		var profitable, unprofitable []*strategy.Signal // 根据 1440 根 K 回测 PnL 分有效/无效，无待确认
+		var validEntry, invalidEntry, exitSignals []*strategy.Signal
 		for _, s := range signals {
-			if s.RoundProfit != nil && *s.RoundProfit {
-				profitable = append(profitable, s)
+			if s.Type == strategy.SignalLongExit || s.Type == strategy.SignalShortExit || s.Type == strategy.SignalShortPanic {
+				exitSignals = append(exitSignals, s)
+			} else if s.RoundProfit != nil && *s.RoundProfit {
+				validEntry = append(validEntry, s)
 			} else {
-				unprofitable = append(unprofitable, s)
+				invalidEntry = append(invalidEntry, s)
 			}
 		}
 		appendSignals := func(list []*strategy.Signal, tag string) {
@@ -147,20 +150,30 @@ func formatSignalsBundle(signals []*strategy.Signal, scanTime time.Time) string 
 				sb.WriteString(fmt.Sprintf("\n%s <b>%s</b> %s\n", emoji, html.EscapeString(s.Symbol), typeLabel))
 				sb.WriteString(fmt.Sprintf("   💵 %.4f · %s\n", s.Price, extra))
 				sb.WriteString(fmt.Sprintf("   📈 总PnL: %.1f USDT  盈利因子: %.2f\n", s.TotalPnLUSDT, s.ProfitFactor))
+				if s.TotalRounds > 0 {
+					sb.WriteString(fmt.Sprintf("   📊 回测: 共 %d 次平仓  胜率 %.1f%%\n", s.TotalRounds, s.WinRate))
+				} else {
+					sb.WriteString("   📊 回测: 暂无平仓记录\n")
+				}
 				sb.WriteString(fmt.Sprintf("   🕐 %s\n", tSig.Format("01-02 15:04")))
 			}
 		}
-		if len(profitable) > 0 {
-			sb.WriteString("\n✅ <b>有效信号</b>\n")
-			appendSignals(profitable, "有效信号")
+		if len(validEntry) > 0 {
+			sb.WriteString("\n✅ <b>有效开仓</b>（PF&gt;=2，执行交易）\n")
+			appendSignals(validEntry, "有效")
 		}
-		if len(unprofitable) > 0 {
+		if len(invalidEntry) > 0 {
 			sb.WriteString("\n────────────────────\n")
-			sb.WriteString("❌ <b>无效信号</b>\n")
-			appendSignals(unprofitable, "无效信号")
+			sb.WriteString("❌ <b>无效开仓</b>（PF&lt;2，仅推送，不执行）\n")
+			appendSignals(invalidEntry, "无效")
+		}
+		if len(exitSignals) > 0 {
+			sb.WriteString("\n────────────────────\n")
+			sb.WriteString("🚪 <b>出场信号</b>（有仓即平，不校验 PF）\n")
+			appendSignals(exitSignals, "出场")
 		}
 		sb.WriteString("\n────────────────────\n")
-		sb.WriteString(fmt.Sprintf("📋 共 %d 条（有效 %d / 无效 %d）", len(profitable)+len(unprofitable), len(profitable), len(unprofitable)))
+		sb.WriteString(fmt.Sprintf("📋 共 %d 条（有效开仓 %d / 无效开仓 %d / 出场 %d）", len(validEntry)+len(invalidEntry)+len(exitSignals), len(validEntry), len(invalidEntry), len(exitSignals)))
 	}
 	sb.WriteString("\n\n")
 	sb.WriteString(timeStr)

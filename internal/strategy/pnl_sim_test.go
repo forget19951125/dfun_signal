@@ -47,6 +47,26 @@ func TestSimulatePnL_SingleShortRound(t *testing.T) {
 	}
 }
 
+func TestTotalRoundsAndWinRate(t *testing.T) {
+	// 3 盈利 + 2 亏损 → 总 5 次平仓，胜率 60%
+	rounds := []RoundPnL{
+		{Profit: true}, {Profit: true}, {Profit: true},
+		{Profit: false}, {Profit: false},
+	}
+	total, winRate := TotalRoundsAndWinRate(rounds)
+	if total != 5 {
+		t.Errorf("total = %d, want 5", total)
+	}
+	if winRate < 59.9 || winRate > 60.1 {
+		t.Errorf("winRate = %.2f%%, want 60%%", winRate)
+	}
+	// 空 rounds
+	total, winRate = TotalRoundsAndWinRate(nil)
+	if total != 0 || winRate != 0 {
+		t.Errorf("nil rounds: total=%d winRate=%.2f, want 0,0", total, winRate)
+	}
+}
+
 func TestSimulatePnL_LongWithAdd(t *testing.T) {
 	// 多底仓 @10, 多加仓 @11, 多出场 @12
 	// avg = (10000+10000)/(1000+909) = 10.48, qty=1909, pnl = (12-10.48)*1909

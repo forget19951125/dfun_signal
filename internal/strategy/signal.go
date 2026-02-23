@@ -20,7 +20,7 @@ const (
 	PanicRSILimit = 20
 	LongTrailPct  = 0.15 // 15% 回撤跟踪止盈，与 Pine 一致
 	VolMAPeriod   = 50
-	DMIPeriod     = 14
+	DMIPeriod     = 12 // 与 Pine ta.dmi(12, 12) 一致
 	RSIPeriod     = 14
 	ATRPeriod     = 14
 	STLen         = 10
@@ -39,15 +39,17 @@ const (
 )
 
 type Signal struct {
-	Symbol        string
-	Type          SignalType
-	Price         float64
-	Time          time.Time
-	Timeframe     string
-	Extra         string
-	RoundProfit   *bool  // 模拟盈亏：true=盈利 round，false=亏损 round，nil=未平仓无法判断
-	TotalPnLUSDT  float64 // 该币种同方向总 PnL（USDT），用于 TG 展示
-	ProfitFactor  float64 // 盈利因子 (总PnL+本金)/本金，用于 TG 展示
+	Symbol       string
+	Type         SignalType
+	Price        float64
+	Time         time.Time
+	Timeframe    string
+	Extra        string
+	RoundProfit  *bool   // 模拟盈亏：true=盈利 round，false=亏损 round，nil=未平仓无法判断
+	TotalPnLUSDT float64 // 该币种多空合并总 PnL（USDT），用于 TG 展示
+	ProfitFactor float64 // 盈利因子 grossProfit/grossLoss（多空合并），用于 TG 展示
+	TotalRounds  int     // 回测期内总平仓次数（每平仓一次算一次）
+	WinRate      float64 // 胜率 0~100，盈利平仓次数/总平仓次数
 }
 
 type Position struct {
@@ -57,10 +59,13 @@ type Position struct {
 	MainQty        float64
 	AddQty         float64
 	HighSinceEntry float64
+	AddedLastBar   bool // Pine: 加仓后 high_marker 重置为当前 bar 的 high
 	MainHalfClosed bool
 	AddHalfClosed  bool
 	EntryTime      time.Time
 	Timeframe      string
+	EntryBarIndex  int // 回测用：进场 bar 索引，该 bar 不检查出场（exit 单在 bar close 才下）
+	AddBarIndex    int // 回测用：加仓 fill bar 索引，该 bar 不检查出场（与 TV 一致，避免加仓后同 bar 出场）
 }
 
 type PositionStore struct {
@@ -122,6 +127,14 @@ func (p *PositionStore) HasShort(symbol string) bool {
 	return ok
 }
 
+// Clear 清空所有仓位，用于 TradingStartTime 模拟 TV 数据起始
+func (p *PositionStore) Clear() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.long = make(map[string]*Position)
+	p.short = make(map[string]*Position)
+}
+
 func klineToSlices(klines []binance.Kline) (highs, lows, closes, volumes []float64) {
 	for _, k := range klines {
 		highs = append(highs, k.High)
@@ -173,9 +186,9 @@ func Check1HLong(symbol string, klines []binance.Kline, store *PositionStore) []
 		if highNow > pos.HighSinceEntry {
 			pos.HighSinceEntry = highNow
 		}
-		// Pine: stop = math.max(st_long, trail)，仅 st_long<close 时参与
+		// Pine: l_stop = math.max(st_long, high_marker*(1-long_trail_percent)) 无条件取 max
 		trailStop := pos.HighSinceEntry * (1 - LongTrailPct)
-		if stLong > 0 && stLong < closeNow {
+		if stLong > 0 {
 			trailStop = math.Max(stLong, trailStop)
 		}
 		// Pine: bar 内 low 触及 stop 即触发
@@ -227,7 +240,6 @@ func CheckShort(symbol string, klines []binance.Kline, store *PositionStore, tf 
 	_, _, adxPrev := indicator.DMI(highs, lows, closes, DMIPeriod, DMIPeriod, 1)
 	volMA := indicator.SMA(volumes, VolMAPeriod, 0)
 	emaTrend := indicator.EMA(closes, EMATrendLen, 0)
-	rsi := indicator.RSI(closes, RSIPeriod, 0)
 	_ = indicator.ATR(highs, lows, closes, ATRPeriod, 0) // 空加仓用 prevAtr
 
 	closeNow := closes[idx]
@@ -250,35 +262,26 @@ func CheckShort(symbol string, klines []binance.Kline, store *PositionStore, tf 
 			prevVolMA := indicator.SMA(volumes[:idx], VolMAPeriod, 0)
 			prevEMA := indicator.EMA(closes[:idx], EMATrendLen, 0)
 			prevRSI := indicator.RSI(closes[:idx], RSIPeriod, 0)
-			prevC, prevO := closes[idx-1], klines[idx-1].Open
+			prevC := closes[idx-1]
 			prevBase := prevADX > float64(ADXLimit) && prevADX > prevADXPrev && prevVolMA > 0
-			prevOK := prevC < prevLB && prevC < prevEMA && prevRSI < 45 && prevC < prevO && prevBase
+			prevOK := prevC < prevLB && prevC < prevEMA && prevRSI < 45 && prevBase
 			if prevOK {
-				// 与 TV 一致：持有多仓时不开空，等多 trail 出场后再开
+				// 与 TV v36 一致：持有多仓时不开空，无阴线要求
 				if store.HasLong(symbol) {
 					return signals
 				}
 				fillPrice := klines[idx].Open
 				signals = append(signals, &Signal{
 					Symbol: symbol, Type: SignalShortMain, Price: fillPrice, Time: time.Now(), Timeframe: tf,
-					Extra: fmt.Sprintf("跌破 Donchian 下轨 下轨=%.4f | RSI<45 + 阴线", prevLB),
+					Extra: fmt.Sprintf("跌破 Donchian 下轨 下轨=%.4f | RSI<45", prevLB),
 				})
 				store.SetShort(symbol, &Position{Symbol: symbol, Direction: "short", AvgPrice: fillPrice, MainQty: 1, AddQty: 0, EntryTime: time.Now(), Timeframe: tf})
 				return signals
 			}
 		}
 	} else {
-		// Pine: if (rsi < panic_rsi_limit and not main_half_closed) strategy.close(50%)
-		if rsi < float64(PanicRSILimit) && !pos.MainHalfClosed {
-			signals = append(signals, &Signal{
-				Symbol: symbol, Type: SignalShortPanic, Price: closeNow, Time: time.Now(), Timeframe: tf,
-				Extra: "RSI<20 恐慌收割 50%",
-			})
-			pos.MainHalfClosed = true
-			pos.AddHalfClosed = true
-		}
-
-		// 空出场：Pine strategy.exit("Exit_Short", stop=st_short) 仅 SuperTrend
+		// Pine v36 无空恐慌收割，仅 SuperTrend 出场
+		// 空出场：Pine strategy.exit("Exit_Short", stop=st_short)
 		stShort, stDir := indicator.SuperTrend(highs, lows, closes, STFactorShort, STLen, 0)
 		prevDir := -2
 		if idx > 0 {
